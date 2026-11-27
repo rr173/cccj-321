@@ -63,11 +63,143 @@ CREATE TABLE IF NOT EXISTS plans (
 
 CREATE INDEX IF NOT EXISTS idx_plans_environment
     ON plans(environment_id, created_at);
+
+-- ---------------------------------------------------------------------------
+-- Capacity-gated rollouts.
+--
+-- A rollout pins one environment revision and hands its *complete* manifest
+-- to registered devices.  The tables below also form the crash-safe journal
+-- that makes an issued execution authorisation survive timeouts, cancellation,
+-- supersession and process restarts.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS devices (
+    id                       TEXT PRIMARY KEY,
+    name                     TEXT NOT NULL UNIQUE,
+    created_at               TEXT NOT NULL,
+    -- newest accepted service-status evidence
+    last_status_seq          INTEGER,
+    last_status_sample_at    TEXT,
+    last_status_serviceable  INTEGER,
+    last_status_received_at  TEXT,
+    -- server clock at the last terminal result.  A device may only count
+    -- as online again from a status sample taken strictly after this instant
+    last_terminal_at         TEXT
+);
+
+CREATE TABLE IF NOT EXISTS device_status_reports (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    device_id    TEXT NOT NULL,
+    seq          INTEGER NOT NULL,
+    sample_time  TEXT NOT NULL,
+    serviceable  INTEGER NOT NULL,
+    received_at  TEXT NOT NULL,
+    FOREIGN KEY (device_id) REFERENCES devices(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_device_status_reports_device
+    ON device_status_reports(device_id, id);
+
+CREATE TABLE IF NOT EXISTS service_groups (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,
+    min_online  INTEGER NOT NULL,
+    created_at  TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS service_group_members (
+    group_id   TEXT NOT NULL,
+    device_id  TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (group_id, device_id),
+    FOREIGN KEY (group_id) REFERENCES service_groups(id),
+    FOREIGN KEY (device_id) REFERENCES devices(id)
+);
+
+CREATE TABLE IF NOT EXISTS rollouts (
+    id               TEXT PRIMARY KEY,
+    environment_id   TEXT NOT NULL,
+    request_id       TEXT NOT NULL UNIQUE,
+    source_revision  INTEGER NOT NULL,
+    manifest         TEXT NOT NULL,
+    status           TEXT NOT NULL,              -- active | cancelled
+    initiated_seq    INTEGER NOT NULL,
+    created_at       TEXT NOT NULL,
+    cancelled_at     TEXT,
+    FOREIGN KEY (environment_id) REFERENCES environments(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rollouts_environment
+    ON rollouts(environment_id, initiated_seq);
+CREATE INDEX IF NOT EXISTS idx_rollouts_request
+    ON rollouts(request_id);
+
+CREATE TABLE IF NOT EXISTS rollout_devices (
+    rollout_id        TEXT NOT NULL,
+    device_id         TEXT NOT NULL,
+    -- pending | possibly_executing | succeeded | failed | not_executed |
+    -- cancelled | superseded
+    status            TEXT NOT NULL,
+    authorization_id  TEXT,
+    superseded_at     TEXT,
+    cancelled_at      TEXT,
+    updated_at        TEXT NOT NULL,
+    PRIMARY KEY (rollout_id, device_id),
+    FOREIGN KEY (rollout_id) REFERENCES rollouts(id),
+    FOREIGN KEY (device_id) REFERENCES devices(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rollout_devices_device
+    ON rollout_devices(device_id, status);
+
+CREATE TABLE IF NOT EXISTS authorizations (
+    id                TEXT PRIMARY KEY,
+    device_id         TEXT NOT NULL,
+    rollout_id        TEXT NOT NULL,
+    -- possibly_executing | succeeded | failed | not_executed
+    status            TEXT NOT NULL,
+    manifest          TEXT NOT NULL,
+    created_at        TEXT NOT NULL,
+    delivered_at      TEXT NOT NULL,
+    last_delivered_at TEXT NOT NULL,
+    delivery_count    INTEGER NOT NULL,
+    terminal_at       TEXT,
+    result_detail     TEXT,
+    result_sample_at  TEXT,
+    UNIQUE (device_id, rollout_id),
+    FOREIGN KEY (device_id) REFERENCES devices(id),
+    FOREIGN KEY (rollout_id) REFERENCES rollouts(id)
+);
+
+-- At most one authorisation per device may be in the only state in which it
+-- could still execute.  Enforced by the database, not just by application
+-- checks, so concurrent polls cannot create two live authorisations.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_authorizations_one_unresolved
+    ON authorizations(device_id) WHERE status = 'possibly_executing';
+
+CREATE INDEX IF NOT EXISTS idx_authorizations_device
+    ON authorizations(device_id, created_at);
 """
 
 
 def utcnow() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+class Clock:
+    """A controllable clock.
+
+    All rollout timing (sampling instant, freshness, terminal instants) reads
+    this instead of the process wall clock, so tests can drive time
+    deterministically.  ``now()`` returns canonical UTC ISO-8601 strings, which
+    sort lexicographically in the same order as instants.
+    """
+
+    def now(self) -> str:
+        return utcnow()
+
+
+CONTROLLABLE_CLOCK = Clock()
 
 
 def connect(db_path: str | Path) -> sqlite3.Connection:

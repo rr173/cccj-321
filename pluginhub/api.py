@@ -13,7 +13,9 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import __version__
+from .db import Clock
 from .ranges import VersionRange
+from .rollout import RolloutService
 from .store import ApiError, Hub, validate_name
 
 
@@ -82,15 +84,70 @@ class RestoreIn(BaseModel):
     expected_revision: Optional[int] = Field(default=None, ge=0)
 
 
+# -- rollout / device protocol schemas ------------------------------------
+
+
+class DeviceIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=200)
+
+
+class ServiceGroupIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=200)
+    min_online: int = Field(ge=0)
+
+
+class GroupMemberIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    device_id: str = Field(min_length=1)
+
+
+class RolloutIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=1, max_length=200)
+    revision: int = Field(ge=0)
+    device_ids: List[str] = Field(min_length=1)
+
+
+class DeviceStatusIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    seq: int = Field(ge=0)
+    sample_time: str = Field(min_length=1)
+    serviceable: bool
+
+
+class DeviceResultIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    status: str = Field(min_length=1)
+    detail: Any = None
+    sample_time: Optional[str] = None
+
+
 def error_response(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status, content={"error": {"code": code, "message": message}}
     )
 
 
-def create_app(db_path: Optional[str] = None) -> FastAPI:
+def create_app(
+    db_path: Optional[str] = None,
+    *,
+    clock: Optional[Clock] = None,
+    status_ttl_seconds: float = 30.0,
+) -> FastAPI:
     path = db_path or os.environ.get("PLUGINHUB_DB", "./pluginhub.sqlite3")
     hub = Hub(path)
+    ttl = float(
+        os.environ.get("PLUGINHUB_STATUS_TTL_SECONDS", status_ttl_seconds)
+    )
+    rollouts = RolloutService(path, clock=clock, status_ttl_seconds=ttl)
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -106,10 +163,16 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         lifespan=lifespan,
     )
     app.state.hub = hub
+    app.state.rollouts = rollouts
 
     @app.exception_handler(ApiError)
     async def _api_error(request: Request, exc: ApiError) -> JSONResponse:
-        return error_response(exc.status_code, exc.code, exc.message)
+        body: dict[str, Any] = {
+            "error": {"code": exc.code, "message": exc.message}
+        }
+        if exc.details is not None:
+            body["error"]["details"] = exc.details
+        return JSONResponse(status_code=exc.status_code, content=body)
 
     @app.exception_handler(RequestValidationError)
     async def _validation_error(
@@ -188,5 +251,96 @@ def create_app(db_path: Optional[str] = None) -> FastAPI:
         return hub.restore_revision(
             env_id, body.revision, expected_revision=body.expected_revision
         )
+
+    # -- registered devices and service groups -----------------------------
+
+    @app.post("/devices", status_code=201)
+    def register_device(body: DeviceIn) -> dict[str, Any]:
+        return rollouts.register_device(body.name)
+
+    @app.get("/devices")
+    def list_devices() -> dict[str, Any]:
+        return {"devices": rollouts.list_devices()}
+
+    @app.get("/devices/{device_id}")
+    def get_device(device_id: str) -> dict[str, Any]:
+        return rollouts.get_device(device_id)
+
+    @app.post("/service-groups", status_code=201)
+    def register_service_group(body: ServiceGroupIn) -> dict[str, Any]:
+        return rollouts.register_group(body.name, body.min_online)
+
+    @app.get("/service-groups")
+    def list_service_groups() -> dict[str, Any]:
+        return {"service_groups": rollouts.list_groups()}
+
+    @app.get("/service-groups/{group_id}")
+    def get_service_group(group_id: str) -> dict[str, Any]:
+        return rollouts.get_group(group_id)
+
+    @app.post("/service-groups/{group_id}/members")
+    def add_service_group_member(
+        group_id: str, body: GroupMemberIn
+    ) -> dict[str, Any]:
+        return rollouts.add_group_member(group_id, body.device_id)
+
+    # -- capacity-gated rollouts -------------------------------------------
+
+    @app.post("/environments/{env_id}/rollouts", status_code=201)
+    def initiate_rollout(env_id: str, body: RolloutIn) -> JSONResponse:
+        view, replayed = rollouts.initiate_rollout(
+            env_id, body.request_id, body.revision, body.device_ids
+        )
+        if replayed:
+            return JSONResponse(
+                status_code=200, content=view, headers={"Idempotent-Replayed": "true"}
+            )
+        return JSONResponse(
+            status_code=201, content=view, headers={"Idempotent-Replayed": "false"}
+        )
+
+    @app.get("/environments/{env_id}/rollouts")
+    def list_rollouts(env_id: str) -> dict[str, Any]:
+        return {"rollouts": rollouts.list_rollouts(env_id)}
+
+    @app.get("/rollouts/{rollout_id}")
+    def get_rollout(rollout_id: str) -> dict[str, Any]:
+        return rollouts.get_rollout(rollout_id)
+
+    @app.get("/rollouts/{rollout_id}/devices/{device_id}")
+    def get_rollout_device(rollout_id: str, device_id: str) -> dict[str, Any]:
+        return rollouts.get_rollout_device(rollout_id, device_id)
+
+    @app.post("/rollouts/{rollout_id}/cancel")
+    def cancel_rollout(rollout_id: str) -> dict[str, Any]:
+        return rollouts.cancel_rollout(rollout_id)
+
+    # -- device protocol ---------------------------------------------------
+
+    @app.post("/devices/{device_id}/status")
+    def device_status(device_id: str, body: DeviceStatusIn) -> dict[str, Any]:
+        return rollouts.report_status(
+            device_id, body.seq, body.sample_time, body.serviceable
+        )
+
+    @app.post("/devices/{device_id}/poll")
+    def device_poll(device_id: str) -> dict[str, Any]:
+        return rollouts.poll(device_id)
+
+    @app.post("/devices/{device_id}/authorizations/{authorization_id}/result")
+    def device_result(
+        device_id: str, authorization_id: str, body: DeviceResultIn
+    ) -> dict[str, Any]:
+        return rollouts.report_result(
+            device_id,
+            authorization_id,
+            body.status,
+            body.detail,
+            sample_time=body.sample_time,
+        )
+
+    @app.get("/devices/{device_id}/rollouts")
+    def device_rollouts(device_id: str) -> dict[str, Any]:
+        return rollouts.device_rollouts(device_id)
 
     return app

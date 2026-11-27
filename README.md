@@ -74,6 +74,119 @@ Any failure leaves the environment byte-for-byte unchanged and marks the plan
 manifest as a new revision. It is subject to the same withdrawal rule: it can
 restore history, but it can never *introduce* a withdrawn version.
 
+## Capacity-gated rollouts to devices
+
+The registry also hands an environment's manifest out to registered devices
+over HTTP polling. **This layer never changes the planner**: it reads only an
+environment revision that has already been applied, and a rollout always
+delivers the *complete* manifest of that pinned revision — never the
+environment's latest version. Cancelling a rollout neither rolls an
+environment back nor revives an older target.
+
+### Concepts
+
+| Concept | Rule |
+| --- | --- |
+| Device | Registered by name. Reports whether it can currently serve via `POST /devices/{id}/status`, carrying a monotonically increasing `seq` and a `sample_time`. |
+| Service group | A pre-registered set of devices with a `min_online` floor. Membership is fixed in advance; it is not edited during a rollout. |
+| Rollout | One initiation request (`request_id`) pinning a `(environment, revision)` and a set of devices. Its manifest is a byte-for-byte copy of that revision. || Authorisation | The server-issued permission for one device to execute the rollout's manifest. A device may have **at most one** authorisation that could still execute. |
+
+### Capacity rule
+
+A device is *online* when its newest accepted service report is serviceable,
+its `sample_time` is within the configured TTL (default 30 s,
+`PLUGINHUB_STATUS_TTL_SECONDS`), it has no authorisation that may still execute,
+and its sample was taken after its last terminal result. Before granting an
+authorisation the server subtracts the candidate from its own groups and
+requires **every** group it serves to still meet `min_online`. Devices that are
+not part of the rollout still contribute online capacity; they just never
+receive work. Concurrent polls run in one `BEGIN IMMEDIATE` transaction, so
+they collectively respect those floors.
+
+### Evidence and stale reports
+
+`seq` must strictly increase and `sample_time` must be strictly newer than the
+newest accepted report; duplicates, out-of-order or back-dated reports are
+rejected (`accepted: false`) and never refresh evidence. Freshness is judged on
+`sample_time`, not on arrival time.
+
+### Authorisation safety invariant
+
+Once a device might have received an authorisation, **nothing** — a client
+timeout, cancellation, a newer rollout targeting the same device, or a service
+restart — may
+
+* count that device as online again, or
+* hand it a second authorisation,
+
+until the device confirms the old authorisation is over (`succeeded`,
+`failed`, `not_executed`) **and** a service report sampled strictly after that
+confirmation has been accepted. Extra polls while an authorisation is
+outstanding redeliver the *same* authorisation (never mint a new one), so a
+reconnect cannot execute it twice; the device should treat the
+`authorization_id` as the idempotency key for its work.
+
+Every update is written in SQLite, and a partial unique index enforces at most
+one `possibly_executing` authorisation per device even under concurrent polls.
+A restarted process therefore finds the outstanding authorisation and keeps
+enforcing it.
+
+### Targeting, cancellation and idempotency
+
+* The device's target is the **most recently initiated active rollout that has
+  not been superseded** for it.
+* Initiating a rollout supersedes only a device row that is still `pending`.
+  An already-issued authorisation is never superseded; it is still reconciled.
+* `POST /rollouts/{id}/cancel` stops only unauthorised `pending` work. Issued
+  authorisations remain possibly executing and must still report. Cancel does
+  not resurrect an older target and does not roll the environment back.
+* Retrying the same initiation request (same `request_id`, environment,
+  revision and device set) returns the existing rollout (`200`,
+  `Idempotent-Replayed: true`) instead of creating a second one. A *confirmed
+  failure* is retried with a **new** `request_id`.
+* Results are scoped to their own authorisation. A late result for an old
+  authorisation updates that old rollout's fact (or is acknowledged as a
+  duplicate); it can never report success for a newer target.
+
+### Device protocol
+
+```text
+1. POST /devices/{id}/status      {"seq": n, "sample_time": ISO-8601, "serviceable": bool}
+2. POST /devices/{id}/poll        -> {"instruction": {...} | null, "reason": "..."}
+3. POST /devices/{id}/authorizations/{auth_id}/result
+                                  {"status": "succeeded|failed|not_executed", "detail": any}
+```
+
+Poll answers:
+
+| Result | Meaning |
+| --- | --- |
+| `instruction` non-null | Execute this manifest under this `authorization_id`. If `redelivery` is true it is the *same* instruction as before. |
+| `null` / `no_target` | No active rollout currently targets the device. |
+| `null` / `device_not_serviceable` | Evidence is missing, stale, or reports unavailable. |
+| `null` / `capacity_guard` | Granting would drop a served group below `min_online`; `group_shortfalls` says which. |
+| `null` / `not_pending` | The device's row is already terminal (e.g. succeeded/failed) or cancelled. |
+
+### Rollout API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/devices` | Register a device |
+| GET | `/devices`, `/devices/{id}` | Device state, evidence, in-flight authorisation |
+| POST | `/devices/{id}/status` | Report serviceability evidence |
+| GET | `/devices/{id}/rollouts` | Per-device rollout progress and confirmed results |
+| POST | `/service-groups` | Register a group with `min_online` |
+| GET | `/service-groups`, `/service-groups/{id}` | Groups with online members |
+| POST | `/service-groups/{id}/members` | Add a pre-registered device to a group |
+| POST | `/environments/{id}/rollouts` | Initiate a rollout (`request_id`, `revision`, `device_ids`) |
+| GET | `/environments/{id}/rollouts`, `/rollouts/{id}` | Rollout progress, per-device states |
+| GET | `/rollouts/{id}/devices/{device_id}` | One device's progress and confirmed result |
+| POST | `/rollouts/{id}/cancel` | Stop unauthorised work only |
+
+Rollout device states distinguish `pending` (not yet released), `possibly_executing`
+(may be running), `succeeded`, `failed`, `not_executed`, `cancelled` (stopped
+before authorisation) and `superseded` (replaced before authorisation).
+
 ## API
 
 | Method | Path | Purpose |
@@ -112,6 +225,11 @@ python -m pip install fastapi uvicorn
 PLUGINHUB_DB=./hub.sqlite3 uvicorn pluginhub.main:app --reload
 ```
 
+`create_app(db_path, clock=..., status_ttl_seconds=...)` accepts a
+controllable `Clock` and the evidence TTL, which the tests use to drive time
+deterministically instead of sleeping. By default the TTL is 30 seconds and
+can be overridden with `PLUGINHUB_STATUS_TTL_SECONDS`.
+
 OpenAPI docs are served at `/docs`.
 
 ## Tests
@@ -126,15 +244,24 @@ restores, immutable declarations, and two concurrency checks. A property test
 compares the solver against a brute-force oracle on 250 random graphs, and a
 separate stress run can raise that number.
 
+The rollout suite (`test_rollout_*.py`) exercises revision pinning, freshness
+and sequence handling, the per-group capacity floor (including concurrent
+polls and multi-group devices), cancellation/supersession, request idempotency,
+result routing, and authorisation survival across disconnects and process
+restarts.
+
 ## Layout
 
 ```
 pluginhub/
-  ranges.py   inclusive integer version ranges
-  db.py       SQLite schema and transaction helpers
-  solver.py   manifest solver (CSP + branch & bound)
-  store.py    domain service (releases, environments, plans, restores)
-  api.py      FastAPI schemas and routes
-  main.py     uvicorn entry point
+  ranges.py          inclusive integer version ranges
+  db.py              SQLite schema and transaction helpers (+ controllable Clock)
+  errors.py          shared ApiError type
+  manifest_utils.py  canonical manifest JSON encoding
+  solver.py          manifest solver (CSP + branch & bound)
+  store.py           domain service (releases, environments, plans, restores)
+  rollout.py         capacity-gated rollout service and device protocol
+  api.py             FastAPI schemas and routes
+  main.py            uvicorn entry point
 tests/
 ```

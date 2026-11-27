@@ -1,14 +1,47 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 import pytest
 from fastapi.testclient import TestClient
 
 from pluginhub.api import create_app
+from pluginhub.db import Clock
+
+pytest_plugins = ["rollout_fixtures"]
+
+
+class FakeClock(Clock):
+    """Deterministic clock shared by the app and the test code."""
+
+    def __init__(self, start: str = "2026-01-01T00:00:00+00:00") -> None:
+        self.current = datetime.fromisoformat(start).astimezone(timezone.utc)
+
+    def now(self) -> str:
+        return self.current.isoformat(timespec="microseconds")
+
+    def instant(self) -> str:
+        return self.now()
+
+    def advance(self, seconds: float) -> str:
+        self.current = self.current + timedelta(seconds=seconds)
+        return self.now()
 
 
 @pytest.fixture()
-def client(tmp_path):
-    app = create_app(str(tmp_path / "hub.sqlite3"))
+def clock() -> FakeClock:
+    return FakeClock()
+
+
+@pytest.fixture()
+def app(tmp_path, clock):
+    return create_app(
+        str(tmp_path / "hub.sqlite3"), clock=clock, status_ttl_seconds=30
+    )
+
+
+@pytest.fixture()
+def client(app):
     with TestClient(app) as test_client:
         yield test_client
 

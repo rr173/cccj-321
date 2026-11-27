@@ -15,18 +15,11 @@ import uuid
 from typing import Any, Iterable, Optional
 
 from .db import connect, immediate, init_db, snapshot, utcnow
+from .errors import ApiError
 from .ranges import VersionRange, ranges_to_json
 from .solver import Infeasible, Release, Solver, SolverLimitExceeded
 
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
-
-
-class ApiError(Exception):
-    def __init__(self, status_code: int, code: str, message: str) -> None:
-        super().__init__(message)
-        self.status_code = status_code
-        self.code = code
-        self.message = message
 
 
 def _manifest_to_json(manifest: dict[str, int]) -> str:
