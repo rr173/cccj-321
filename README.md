@@ -295,6 +295,113 @@ releases). Error codes used by this layer: `missing_package_headers`,
 `package_reclaimed` (HTTP 410), `package_not_found`,
 `package_reclaim_blocked`, `rollout_package_unavailable`.
 
+## Prepaid point purchasing
+
+Changes that introduce priced plugin versions are paid for out of prepaid
+point credit with a time-limited quote. **No payment channel is involved** —
+an administrator charges an account directly.
+
+### Accounts, credit and prices
+
+| Concept | Rule |
+| --- | --- |
+| Billing account | One account can pay for changes in **any number** of environments. |
+| Credit batch | One recharge: a **positive integer** number of points plus an expiry instant. `plugin` restricts the credit to that plugin name; omitted = general-purpose. |
+| Price | A **non-negative integer** attached to one registered `(name, version)`. An unpriced version is **free**. `points: 0` is a valid explicit price. |
+| Expiry | Expiry is **inclusive**: at the stated instant (and later) the batch is expired. Expired, *unheld* points can never be spent. Points **held by a live quote** remain usable even after their batch expires — the hold was carved out while the credit was valid. |
+
+Recharging and creating a quote take a `request_id`. The same identifier on the
+same account for the same operation means one operation: an identical retry
+returns the original result (`200`, `Idempotent-Replayed: true`) and creates
+nothing; reusing it with different parameters is rejected
+(`409 request_id_conflict`). Retries and restarts therefore never recharge,
+hold, charge or create a revision twice.
+
+### What a quote charges
+
+A quote is requested for one **pending plan** or one **restore of an
+historical revision**, paid by a given account:
+
+* every `(name, version)` the target manifest **newly introduces** relative to
+  the environment's current live manifest is charged at its **current price**
+  — dependencies included;
+* a pair kept exactly as it is costs nothing;
+* removing a plugin is never refunded.
+
+The quote reports its `charges`, `cost_total`, `expires_at` and the concrete
+batch `allocations`, and **holds** the points so another quote cannot spend
+them. If the balance cannot cover the whole quote, no hold is created at all
+(`409 insufficient_points`). Allocation order:
+
+1. plugin-specific credit for that pair's plugin **before** general credit;
+2. within the same class, the batch that **expires first** (then the oldest,
+   then its id).
+
+A pending quote's price is frozen: later price changes do not affect it.
+
+### Confirming a quote
+
+`POST /quotes/{id}/confirm` consumes the held points **and** applies the quoted
+change in one `BEGIN IMMEDIATE` transaction:
+
+* the quote must still be open and unexpired;
+* the environment must still be at the quote's `base_revision`;
+* the original apply/restore rules must still hold (plan still pending, versions
+  still present/selectable, roots and immutable dependencies satisfied);
+* **nothing is re-solved** and no version is substituted.
+
+Success returns the new environment revision plus a `receipt` listing the
+charged pairs and the batches used. A restore that produces no new revision
+still produces no revision (and charges nothing). A retried confirmation of a
+confirmed quote returns the **original receipt** — it never charges or creates
+a revision again.
+
+Any failure — expired quote, moved environment, no-longer-applicable change —
+leaves the environment untouched, releases the hold (`cancelled`, `expired` or
+`invalidated`), and never turns already-expired points back into spendable
+credit. Releasing a hold is not a refund of expired credit.
+
+### Direct apply and restore
+
+`POST /environments/{id}/plans/{id}/apply` and `POST
+/environments/{id}/restore` still complete **free** changes on their own. A
+change that introduces any priced pair is refused with `409 quote_required`
+(and changes nothing), so the paid path cannot be bypassed. Device rollouts and
+package storage rules are unchanged.
+
+### Billing API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| POST | `/billing/accounts` | Create a purchasing account |
+| GET | `/billing/accounts`, `/billing/accounts/{id}` | Accounts with available/held/consumed/expired points, batches and quotes |
+| POST | `/billing/accounts/{id}/recharges` | Recharge (`request_id`, `points`, `expires_at`, optional `plugin`) |
+| PUT | `/plugins/{name}/versions/{version}/price` | Set a version's non-negative price (`points`) |
+| GET | `/plugins/{name}/versions/{version}/price`, `/plugin-prices` | Read prices |
+| POST | `/environments/{id}/quotes` | Quote a pending plan (`kind: "plan", plan_id`) or restore (`kind: "restore", revision`) |
+| GET | `/environments/{id}/quotes`, `/billing/accounts/{id}/quotes`, `/quotes/{id}` | Read quotes |
+| POST | `/quotes/{id}/confirm` | Charge and apply atomically; returns revision + receipt |
+| POST | `/quotes/{id}/cancel` | Release the hold without charging |
+
+The quote latency window defaults to 15 minutes and is configurable with
+`PLUGINHUB_QUOTE_TTL_SECONDS` or `create_app(..., quote_ttl_seconds=...)`, so
+tests can drive time through the same `Clock` the rest of the service uses.
+
+```bash
+BASE=http://127.0.0.1:8000
+ACCT=$(curl -s $BASE/billing/accounts -H 'content-type: application/json' \
+  -d '{"name":"pool"}' | jq -r .id)
+curl -s $BASE/billing/accounts/$ACCT/recharges -H 'content-type: application/json' \
+  -d '{"request_id":"top-up-1","points":100,"expires_at":"2030-01-01T00:00:00Z"}'
+curl -s -X PUT $BASE/plugins/app/versions/2/price \
+  -H 'content-type: application/json' -d '{"points":40}'
+QUOTE=$(curl -s $BASE/environments/$ENV/quotes -H 'content-type: application/json' \
+  -d "{\"request_id\":\"quote-1\",\"account_id\":\"$ACCT\",\"kind\":\"plan\",\"plan_id\":\"$PLAN\"}" \
+  | jq -r .id)
+curl -s -X POST $BASE/quotes/$QUOTE/confirm | jq '{receipt, result}'
+```
+
+
 ### Package verification
 
 `scripts/verify_packages.py` starts two real uvicorn processes over one shared
@@ -308,6 +415,20 @@ committed and no plugin is executed:
 ```bash
 python3 scripts/verify_packages.py                 # 256 MiB package
 python3 scripts/verify_packages.py --size-mib 8    # quicker smoke run
+```
+
+### Billing verification
+
+`scripts/verify_billing.py` starts two real uvicorn processes over one shared
+SQLite file and drives the billing HTTP API end to end: recharge/replay
+conflicts, non-negative pricing, quoting only newly introduced versions,
+allocation order, insufficient-balance refusal, cross-process races on the
+same account, atomic confirmation returning the same receipt when retried,
+free direct apply/restore versus `quote_required`, and hold release for
+cancelled/invalidated quotes:
+
+```bash
+python3 scripts/verify_billing.py
 ```
 
 ## API
@@ -327,8 +448,14 @@ python3 scripts/verify_packages.py --size-mib 8    # quicker smoke run
 | GET | `/environments/{id}/history` | Revision history |
 | POST | `/environments/{id}/plans` | Compute a plan (non-mutating) |
 | GET | `/environments/{id}/plans`, `/plans/{id}` | Read plans |
-| POST | `/environments/{id}/plans/{plan_id}/apply` | Apply a plan |
-| POST | `/environments/{id}/restore` | Restore an older manifest |
+| POST | `/environments/{id}/plans/{plan_id}/apply` | Apply a plan (free changes; paid ones need a confirmed quote) |
+| POST | `/environments/{id}/restore` | Restore an older manifest (same rule) |
+| POST | `/environments/{id}/quotes` | Quote a pending plan or a restore |
+| GET | `/environments/{id}/quotes`, `/quotes/{id}` | Read quotes |
+| POST | `/quotes/{id}/confirm`, `/quotes/{id}/cancel` | Charge & apply, or release the hold |
+| POST | `/billing/accounts`, GET `/billing/accounts/{id}` | Purchasing accounts and point balances |
+| POST | `/billing/accounts/{id}/recharges` | Recharge points with an expiry |
+| PUT | `/plugins/{name}/versions/{version}/price` | Set a version price |
 | GET | `/health` | Liveness |
 
 Errors are always `{"error": {"code": "...", "message": "..."}}`.
@@ -356,13 +483,15 @@ uvicorn pluginhub.main:app --reload
 ```
 
 `create_app(db_path, clock=..., status_ttl_seconds=..., package_dir=...,
-max_tmp_age_seconds=...)` accepts a controllable `Clock`, the evidence TTL,
-the package storage directory and the grace period after which an
-interrupted-upload temp file is considered stale and swept. By default the TTL
-is 30 seconds, packages live in `./pluginhub-packages` and stale temp files
-are 1 hour old; override them with `PLUGINHUB_STATUS_TTL_SECONDS`,
-`PLUGINHUB_PACKAGE_DIR` and `PLUGINHUB_TMP_MAX_AGE_SECONDS`. Any number of
-processes may share the same `PLUGINHUB_DB` and `PLUGINHUB_PACKAGE_DIR`.
+max_tmp_age_seconds=..., quote_ttl_seconds=...)` accepts a controllable `Clock`,
+the evidence TTL, the package storage directory, the grace period after which an
+interrupted-upload temp file is considered stale and swept, and the quote
+validity window. By default the TTL is 30 seconds, packages live in
+`./pluginhub-packages`, stale temp files are 1 hour old and quotes last 15
+minutes; override them with `PLUGINHUB_STATUS_TTL_SECONDS`,
+`PLUGINHUB_PACKAGE_DIR`, `PLUGINHUB_TMP_MAX_AGE_SECONDS` and
+`PLUGINHUB_QUOTE_TTL_SECONDS`. Any number of processes may share the same
+`PLUGINHUB_DB` and `PLUGINHUB_PACKAGE_DIR`.
 
 OpenAPI docs are served at `/docs`.
 
@@ -392,6 +521,18 @@ reconciliation after simulated crashes (`test_package_*.py`), plus threaded
 upload/reclaim races (`test_package_concurrency.py`). The cross-process
 behaviour over real HTTP is verified by `scripts/verify_packages.py`.
 
+The billing suite (`test_billing.py`) covers recharge/idempotency, prices,
+costing of newly introduced versions (dependencies included, kept pairs free,
+no refunds), allocation order (plugin-specific first, soonest expiry first),
+insufficient balance leaving no hold, confirmation applying a revision and
+charging atomically, retried confirmations returning the original receipt,
+cancellation and expiry releasing holds without reviving expired credit,
+holds surviving a batch expiry until the quote does, frozen quote prices,
+revalidation failures (moved revision, withdrawal, deleted version), direct
+apply/restore refusing priced changes, restores that produce no revision, and
+threaded plus two-process races over one SQLite file. The cross-process HTTP
+behaviour is also verified by `scripts/verify_billing.py`.
+
 ## Layout
 
 ```
@@ -402,6 +543,8 @@ pluginhub/
   manifest_utils.py  canonical manifest JSON encoding
   solver.py          manifest solver (CSP + branch & bound)
   store.py           domain service (releases, environments, plans, restores)
+  pricing.py         version prices and the cost of a manifest transition
+  billing.py         prepaid credit batches, quotes, holds and confirmation
   rollout.py         capacity-gated rollout service and device protocol
   packages.py        content-addressed package storage, binding and reclamation
   api.py             FastAPI schemas and routes
@@ -409,4 +552,5 @@ pluginhub/
 tests/
 scripts/
   verify_packages.py  two-process end-to-end package verification (256 MiB)
+  verify_billing.py   two-process end-to-end billing verification
 ```

@@ -216,6 +216,103 @@ CREATE TABLE IF NOT EXISTS package_bindings (
 
 CREATE INDEX IF NOT EXISTS idx_package_bindings_blob
     ON package_bindings(sha256);
+
+-- ---------------------------------------------------------------------------
+-- Prepaid point purchasing and time-limited quotes.
+--
+-- One billing account can pay for changes in any number of environments.
+-- Credit arrives in *batches*: an administrator recharges a positive integer
+-- number of points with an expiry instant, optionally restricted to one plugin
+-- name (NULL means general-purpose credit).  A quote reserves (holds) points
+-- from concrete batches; confirmation consumes them in the same transaction
+-- that applies the environment change.  Prices are per registered version and
+-- are looked up only when a quote is created, so a pending quote is immune to
+-- later price changes.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS billing_accounts (
+    id         TEXT PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS credit_batches (
+    id                  TEXT PRIMARY KEY,
+    account_id          TEXT NOT NULL,
+    request_id          TEXT NOT NULL,
+    points              INTEGER NOT NULL CHECK (points > 0),
+    -- NULL = general-purpose; otherwise spendable only for this plugin name.
+    plugin              TEXT,
+    expires_at          TEXT NOT NULL,
+    created_at          TEXT NOT NULL,
+    consumed_points     INTEGER NOT NULL DEFAULT 0
+        CHECK (consumed_points >= 0 AND consumed_points <= points),
+    request_fingerprint TEXT NOT NULL,
+    UNIQUE (account_id, request_id),
+    FOREIGN KEY (account_id) REFERENCES billing_accounts(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_credit_batches_account
+    ON credit_batches(account_id, expires_at, created_at, id);
+
+CREATE TABLE IF NOT EXISTS plugin_prices (
+    name       TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    points     INTEGER NOT NULL CHECK (points >= 0),
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (name, version),
+    FOREIGN KEY (name, version) REFERENCES plugin_versions(name, version)
+);
+
+CREATE TABLE IF NOT EXISTS quotes (
+    id                  TEXT PRIMARY KEY,
+    account_id          TEXT NOT NULL,
+    environment_id      TEXT NOT NULL,
+    request_id          TEXT NOT NULL,
+    kind                TEXT NOT NULL CHECK (kind IN ('plan', 'restore')),
+    plan_id             TEXT,
+    restore_revision    INTEGER,
+    base_revision       INTEGER NOT NULL,
+    target_manifest     TEXT NOT NULL,
+    roots               TEXT NOT NULL,
+    cost_total          INTEGER NOT NULL CHECK (cost_total >= 0),
+    cost_lines          TEXT NOT NULL,
+    allocations         TEXT NOT NULL,
+    status              TEXT NOT NULL
+        CHECK (status IN ('held', 'confirmed', 'cancelled', 'expired',
+                          'invalidated')),
+    expires_at          TEXT NOT NULL,
+    created_at          TEXT NOT NULL,
+    confirmed_at        TEXT,
+    closed_at           TEXT,
+    applied_revision    INTEGER,
+    no_new_revision     INTEGER,
+    receipt             TEXT,
+    result_environment  TEXT,
+    result_json         TEXT,
+    request_fingerprint TEXT NOT NULL,
+    UNIQUE (account_id, request_id),
+    FOREIGN KEY (account_id) REFERENCES billing_accounts(id),
+    FOREIGN KEY (environment_id) REFERENCES environments(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_quotes_environment
+    ON quotes(environment_id, created_at);
+CREATE INDEX IF NOT EXISTS idx_quotes_open
+    ON quotes(status, expires_at);
+
+CREATE TABLE IF NOT EXISTS quote_holds (
+    quote_id   TEXT NOT NULL,
+    batch_id   TEXT NOT NULL,
+    applied_to TEXT NOT NULL,
+    points     INTEGER NOT NULL CHECK (points > 0),
+    PRIMARY KEY (quote_id, batch_id, applied_to),
+    FOREIGN KEY (quote_id) REFERENCES quotes(id),
+    FOREIGN KEY (batch_id) REFERENCES credit_batches(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_quote_holds_batch
+    ON quote_holds(batch_id);
 """
 
 

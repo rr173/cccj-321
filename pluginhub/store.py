@@ -16,6 +16,7 @@ from typing import Any, Iterable, Optional
 
 from .db import connect, immediate, init_db, snapshot, utcnow
 from .errors import ApiError
+from .pricing import cost_lines
 from .ranges import VersionRange, ranges_to_json
 from .solver import Infeasible, Release, Solver, SolverLimitExceeded
 
@@ -503,55 +504,94 @@ class Hub:
                         " plan does not satisfy",
                     )
 
+    def _commit_manifest(
+        self,
+        conn: Any,
+        env_id: str,
+        env: Any,
+        manifest: dict[str, int],
+        roots_json: str,
+        now: str,
+    ) -> tuple[int, str]:
+        """Write one new revision inside the caller's write transaction."""
+        new_revision = int(env["revision"]) + 1
+        manifest_json = _manifest_to_json(manifest)
+        conn.execute(
+            "UPDATE environments SET revision = ?, manifest = ?,"
+            " roots = ?, updated_at = ? WHERE id = ?",
+            (new_revision, manifest_json, roots_json, now, env_id),
+        )
+        conn.execute(
+            "INSERT INTO environment_revisions"
+            " (environment_id, revision, manifest, roots, created_at)"
+            " VALUES (?, ?, ?, ?, ?)",
+            (env_id, new_revision, manifest_json, roots_json, now),
+        )
+        return new_revision, manifest_json
+
+    def _load_plan_for_apply(
+        self, conn: Any, env_id: str, plan_id: str
+    ) -> tuple[Any, Any, dict[str, int], dict[str, int], list[VersionRange]]:
+        """Read and fully validate a pending plan inside a write transaction."""
+        env = self._load_env(conn, env_id)
+        plan = conn.execute(
+            "SELECT * FROM plans WHERE id = ? AND environment_id = ?",
+            (plan_id, env_id),
+        ).fetchone()
+        if plan is None:
+            raise ApiError(404, "plan_not_found", f"plan {plan_id!r} unknown")
+        if plan["status"] != "proposed":
+            raise ApiError(
+                409,
+                "plan_not_pending",
+                f"plan is {plan['status']}, not pending",
+            )
+        current = _manifest_from_json(env["manifest"])
+        manifest = _manifest_from_json(plan["manifest"])
+        roots = _roots_from_json(plan["roots"])
+        if int(plan["base_revision"]) != int(env["revision"]):
+            raise ApiError(
+                409,
+                "stale_plan",
+                f"plan was computed for revision"
+                f" {int(plan['base_revision'])}, but the environment is"
+                f" at revision {int(env['revision'])}; recompute the plan",
+            )
+        self._validate_manifest_applicable(conn, manifest, current, roots)
+        return env, plan, current, manifest, roots
+
     def apply_plan(self, env_id: str, plan_id: str) -> dict[str, Any]:
+        """Apply a plan directly.
+
+        Free changes keep working exactly as before.  A change that introduces
+        one or more priced ``(name, version)`` pairs must go through a quote:
+        the direct endpoint refuses it (``409 quote_required``) and changes
+        nothing, so paid work cannot bypass billing.
+        """
         now = utcnow()
         conn = self._connect()
         try:
             try:
                 with immediate(conn):
-                    env = self._load_env(conn, env_id)
-                    plan = conn.execute(
-                        "SELECT * FROM plans WHERE id = ? AND environment_id = ?",
-                        (plan_id, env_id),
-                    ).fetchone()
-                    if plan is None:
-                        raise ApiError(
-                            404, "plan_not_found", f"plan {plan_id!r} unknown"
-                        )
-                    if plan["status"] != "proposed":
+                    env, plan, current, manifest, roots = self._load_plan_for_apply(
+                        conn, env_id, plan_id
+                    )
+                    lines, total = cost_lines(conn, current, manifest)
+                    if total > 0:
                         raise ApiError(
                             409,
-                            "plan_not_pending",
-                            f"plan is {plan['status']}, not pending",
+                            "quote_required",
+                            "this plan introduces priced plugin versions; create"
+                            " a quote and confirm it instead of applying directly",
+                            details={"cost_total": total, "charges": lines},
                         )
-                    current = _manifest_from_json(env["manifest"])
-                    manifest = _manifest_from_json(plan["manifest"])
-                    roots = _roots_from_json(plan["roots"])
-                    if int(plan["base_revision"]) != int(env["revision"]):
-                        raise ApiError(
-                            409,
-                            "stale_plan",
-                            f"plan was computed for revision"
-                            f" {int(plan['base_revision'])}, but the environment is"
-                            f" at revision {int(env['revision'])}; recompute the plan",
-                        )
-                    self._validate_manifest_applicable(
-                        conn, manifest, current, roots
-                    )
-
-                    new_revision = int(env["revision"]) + 1
-                    manifest_json = _manifest_to_json(manifest)
-                    roots_json = plan["roots"]
-                    conn.execute(
-                        "UPDATE environments SET revision = ?, manifest = ?,"
-                        " roots = ?, updated_at = ? WHERE id = ?",
-                        (new_revision, manifest_json, roots_json, now, env_id),
-                    )
-                    conn.execute(
-                        "INSERT INTO environment_revisions"
-                        " (environment_id, revision, manifest, roots, created_at)"
-                        " VALUES (?, ?, ?, ?, ?)",
-                        (env_id, new_revision, manifest_json, roots_json, now),
+                    self._commit_manifest(
+                        conn,
+                        env_id,
+                        env,
+                        manifest,
+                        plan["roots"],
+                        now,
                     )
                     conn.execute(
                         "UPDATE plans SET status = 'applied', applied_at = ?"
@@ -564,6 +604,7 @@ class Hub:
                 if exc.code not in {
                     "plan_not_found",
                     "plan_not_pending",
+                    "quote_required",
                 }:
                     self._mark_rejected(plan_id, f"{exc.code}: {exc.message}")
                 raise
@@ -591,6 +632,11 @@ class Hub:
         target_revision: int,
         expected_revision: Optional[int] = None,
     ) -> dict[str, Any]:
+        """Restore an old manifest directly (free changes only).
+
+        A restore that would introduce priced versions must be quoted first,
+        exactly like a paid plan.
+        """
         now = utcnow()
         conn = self._connect()
         try:
@@ -627,23 +673,21 @@ class Hub:
                 manifest = _manifest_from_json(target["manifest"])
                 roots = _roots_from_json(target["roots"])
                 self._validate_manifest_applicable(conn, manifest, current, roots)
+                lines, total = cost_lines(conn, current, manifest)
+                if total > 0:
+                    raise ApiError(
+                        409,
+                        "quote_required",
+                        "this restore introduces priced plugin versions; create"
+                        " a quote and confirm it instead of restoring directly",
+                        details={"cost_total": total, "charges": lines},
+                    )
 
                 if manifest == current and target["roots"] == env["roots"]:
                     return self._env_out(env)
 
-                new_revision = int(env["revision"]) + 1
-                manifest_json = target["manifest"]
-                roots_json = target["roots"]
-                conn.execute(
-                    "UPDATE environments SET revision = ?, manifest = ?, roots = ?,"
-                    " updated_at = ? WHERE id = ?",
-                    (new_revision, manifest_json, roots_json, now, env_id),
-                )
-                conn.execute(
-                    "INSERT INTO environment_revisions"
-                    " (environment_id, revision, manifest, roots, created_at)"
-                    " VALUES (?, ?, ?, ?, ?)",
-                    (env_id, new_revision, manifest_json, roots_json, now),
+                self._commit_manifest(
+                    conn, env_id, env, manifest, target["roots"], now
                 )
                 conn.execute(
                     "INSERT INTO plans"
@@ -654,8 +698,8 @@ class Hub:
                         uuid.uuid4().hex,
                         env_id,
                         int(env["revision"]),
-                        roots_json,
-                        manifest_json,
+                        target["roots"],
+                        target["manifest"],
                         _kept_count(manifest, current),
                         now,
                         now,

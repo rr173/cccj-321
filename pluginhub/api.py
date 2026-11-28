@@ -13,6 +13,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import __version__
+from .billing import BillingService
 from .db import Clock
 from .packages import PackageService, STREAM_CHUNK_SIZE, _AlreadyBound
 from .ranges import VersionRange
@@ -138,6 +139,47 @@ class ReclaimIn(BaseModel):
     reason: Optional[str] = Field(default=None, max_length=2000)
 
 
+# -- billing schemas --------------------------------------------------------
+
+
+class AccountIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=200)
+
+
+class RechargeIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=1, max_length=200)
+    points: int = Field(gt=0)
+    expires_at: str = Field(min_length=1)
+    plugin: Optional[str] = None
+
+    @field_validator("plugin")
+    @classmethod
+    def _check_plugin(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            validate_name(value)
+        return value
+
+
+class PriceIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    points: int = Field(ge=0)
+
+
+class QuoteIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=1, max_length=200)
+    account_id: str = Field(min_length=1)
+    kind: str = Field(pattern="^(plan|restore)$")
+    plan_id: Optional[str] = None
+    revision: Optional[int] = Field(default=None, ge=0)
+
+
 def error_response(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status, content={"error": {"code": code, "message": message}}
@@ -151,6 +193,7 @@ def create_app(
     status_ttl_seconds: float = 30.0,
     package_dir: Optional[str] = None,
     max_tmp_age_seconds: Optional[float] = None,
+    quote_ttl_seconds: float = 900.0,
 ) -> FastAPI:
     path = db_path or os.environ.get("PLUGINHUB_DB", "./pluginhub.sqlite3")
     pkg_dir = package_dir or os.environ.get(
@@ -171,6 +214,15 @@ def create_app(
     rollouts = RolloutService(
         path, clock=clock, status_ttl_seconds=ttl, package_service=packages
     )
+    quote_ttl = float(
+        os.environ.get("PLUGINHUB_QUOTE_TTL_SECONDS", quote_ttl_seconds)
+    )
+    billing = BillingService(
+        path,
+        clock=clock,
+        hub=hub,
+        quote_ttl_seconds=quote_ttl,
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -187,6 +239,7 @@ def create_app(
     )
     app.state.hub = hub
     app.state.rollouts = rollouts
+    app.state.billing = billing
 
     @app.exception_handler(ApiError)
     async def _api_error(request: Request, exc: ApiError) -> JSONResponse:
@@ -460,6 +513,111 @@ def create_app(
         return hub.restore_revision(
             env_id, body.revision, expected_revision=body.expected_revision
         )
+
+    # -- billing: accounts, credit and prices ------------------------------
+
+    @app.post("/billing/accounts", status_code=201)
+    def create_billing_account(body: AccountIn) -> dict[str, Any]:
+        """Create one purchasing account; several environments may share it."""
+        return billing.create_account(body.name)
+
+    @app.get("/billing/accounts")
+    def list_billing_accounts() -> dict[str, Any]:
+        return {"accounts": billing.list_accounts()}
+
+    @app.get("/billing/accounts/{account_id}")
+    def get_billing_account(account_id: str) -> dict[str, Any]:
+        return billing.get_account(account_id)
+
+    @app.post("/billing/accounts/{account_id}/recharges", status_code=201)
+    def recharge_account(account_id: str, body: RechargeIn) -> JSONResponse:
+        """Add a positive integer number of points that expire at ``expires_at``.
+
+        ``plugin`` restricts the credit to that plugin's versions; omitting it
+        creates general-purpose credit.  ``request_id`` makes the recharge
+        idempotent per account.
+        """
+        view, replayed = billing.recharge(
+            account_id,
+            body.request_id,
+            body.points,
+            body.expires_at,
+            plugin=body.plugin,
+        )
+        return JSONResponse(
+            status_code=200 if replayed else 201,
+            content=view,
+            headers={"Idempotent-Replayed": "true" if replayed else "false"},
+        )
+
+    @app.put("/plugins/{name}/versions/{version}/price")
+    def set_plugin_price(name: str, version: int, body: PriceIn) -> dict[str, Any]:
+        """Set a non-negative integer price for a registered version."""
+        return billing.set_price(name, version, body.points)
+
+    @app.get("/plugins/{name}/versions/{version}/price")
+    def get_plugin_price(name: str, version: int) -> dict[str, Any]:
+        return billing.get_price(name, version)
+
+    @app.get("/plugin-prices")
+    def list_plugin_prices() -> dict[str, Any]:
+        return {"prices": billing.list_prices()}
+
+    # -- billing: quotes ---------------------------------------------------
+
+    @app.post("/environments/{env_id}/quotes", status_code=201)
+    def create_quote(env_id: str, body: QuoteIn) -> JSONResponse:
+        """Price a pending plan or a restore of an historical revision.
+
+        Only newly introduced ``(name, version)`` pairs are charged at current
+        prices; kept pairs are free and removals never refund.  The quote holds
+        the points it needs (updated: returns ``409 insufficient_points`` and
+        holds nothing otherwise), lists its cost and validity window, and is
+        immune to later price changes.
+        """
+        view, replayed = billing.create_quote(
+            body.account_id,
+            body.request_id,
+            env_id,
+            body.kind,
+            plan_id=body.plan_id,
+            restore_revision=body.revision,
+        )
+        return JSONResponse(
+            status_code=200 if replayed else 201,
+            content=view,
+            headers={"Idempotent-Replayed": "true" if replayed else "false"},
+        )
+
+    @app.get("/environments/{env_id}/quotes")
+    def list_environment_quotes(env_id: str) -> dict[str, Any]:
+        return {"quotes": billing.list_quotes(environment_id=env_id)}
+
+    @app.get("/billing/accounts/{account_id}/quotes")
+    def list_account_quotes(account_id: str) -> dict[str, Any]:
+        return {"quotes": billing.list_quotes(account_id=account_id)}
+
+    @app.get("/quotes/{quote_id}")
+    def get_quote(quote_id: str) -> dict[str, Any]:
+        return billing.get_quote(quote_id)
+
+    @app.post("/quotes/{quote_id}/confirm")
+    def confirm_quote(quote_id: str) -> JSONResponse:
+        """Consume the held points and apply the quoted change atomically.
+
+        Re-validates the quote's validity, the environment revision, and the
+        original apply/restore rules without re-solving.  Returns the resulting
+        environment revision and the charge receipt.  An expired quote, or one
+        whose change no longer applies, changes nothing and releases its hold.
+        """
+        view = billing.confirm_quote(quote_id)
+        status = 200 if view["status"] == "confirmed" else 409
+        return JSONResponse(status_code=status, content=view)
+
+    @app.post("/quotes/{quote_id}/cancel")
+    def cancel_quote(quote_id: str) -> dict[str, Any]:
+        """Release the quote's hold; no points are charged."""
+        return billing.cancel_quote(quote_id)
 
     # -- registered devices and service groups -----------------------------
 
