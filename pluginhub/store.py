@@ -64,8 +64,11 @@ def _kept_count(manifest: dict[str, int], current: dict[str, int]) -> int:
 
 
 class Hub:
-    def __init__(self, db_path: str) -> None:
+    def __init__(self, db_path: str, package_service: Optional[Any] = None) -> None:
         self.db_path = db_path
+        # Optional PackageService; when present, version reads embed the
+        # bound package descriptor (digest, size, storage status).
+        self.package_service = package_service
         init_db(db_path)
 
     def _connect(self):
@@ -168,11 +171,17 @@ class Hub:
                         "SELECT * FROM plugin_versions WHERE name = ? AND version = ?",
                         (name, version),
                     ).fetchone()
+                    view = self._version_out(row, conn)
         finally:
             conn.close()
-        return self._version_out(row)
+        return view
 
-    def _version_out(self, row: Any) -> dict[str, Any]:
+    def _version_out(self, row: Any, conn: Optional[Any] = None) -> dict[str, Any]:
+        package = None
+        if self.package_service is not None and conn is not None:
+            package = self.package_service.binding_for(
+                conn, row["name"], int(row["version"])
+            )
         return {
             "name": row["name"],
             "version": int(row["version"]),
@@ -181,6 +190,7 @@ class Hub:
             "withdrawn_at": row["withdrawn_at"],
             "withdrawn_reason": row["withdrawn_reason"],
             "created_at": row["created_at"],
+            "package": package,
         }
 
     def list_plugins(self) -> list[dict[str, Any]]:
@@ -190,11 +200,13 @@ class Hub:
                 rows = conn.execute(
                     "SELECT * FROM plugin_versions ORDER BY name, version"
                 ).fetchall()
+                grouped: dict[str, list[dict[str, Any]]] = {}
+                for row in rows:
+                    grouped.setdefault(row["name"], []).append(
+                        self._version_out(row, conn)
+                    )
         finally:
             conn.close()
-        grouped: dict[str, list[dict[str, Any]]] = {}
-        for row in rows:
-            grouped.setdefault(row["name"], []).append(self._version_out(row))
         return [{"name": name, "versions": versions} for name, versions in grouped.items()]
 
     def get_plugin(self, name: str) -> dict[str, Any]:
@@ -205,14 +217,12 @@ class Hub:
                     "SELECT * FROM plugin_versions WHERE name = ? ORDER BY version",
                     (name,),
                 ).fetchall()
+                versions = [self._version_out(row, conn) for row in rows]
         finally:
             conn.close()
         if not rows:
             raise ApiError(404, "plugin_not_found", f"plugin {name!r} unknown")
-        return {
-            "name": name,
-            "versions": [self._version_out(row) for row in rows],
-        }
+        return {"name": name, "versions": versions}
 
     # -- environments -----------------------------------------------------
 

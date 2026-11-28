@@ -36,7 +36,13 @@ def clock() -> FakeClock:
 @pytest.fixture()
 def app(tmp_path, clock):
     return create_app(
-        str(tmp_path / "hub.sqlite3"), clock=clock, status_ttl_seconds=30
+        str(tmp_path / "hub.sqlite3"),
+        clock=clock,
+        status_ttl_seconds=30,
+        package_dir=str(tmp_path / "packages"),
+        # Tests inspect storage immediately after simulated crashes, so no
+        # age grace period is needed.
+        max_tmp_age_seconds=0,
     )
 
 
@@ -44,6 +50,11 @@ def app(tmp_path, clock):
 def client(app):
     with TestClient(app) as test_client:
         yield test_client
+
+
+@pytest.fixture()
+def package_dir(tmp_path):
+    return tmp_path / "packages"
 
 
 def publish(client, name, version, deps=()):

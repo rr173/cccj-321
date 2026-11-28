@@ -187,6 +187,129 @@ Rollout device states distinguish `pending` (not yet released), `possibly_execut
 (may be running), `succeeded`, `failed`, `not_executed`, `cancelled` (stopped
 before authorisation) and `superseded` (replaced before authorisation).
 
+## Plugin package storage and retirement
+
+Releases are still usable as pure metadata (planning and rollouts never
+execute plugin code), but a publisher can additionally bind an **immutable
+package** — the plugin's raw bytes — to a registered, non-withdrawn version.
+
+### Content-addressed blobs and immutable bindings
+
+A package is identified by its **SHA-256 digest and byte length**. The bytes
+live once on disk under the package directory
+(`blobs/<xx>/<yy>/<sha256>`); `package_blobs` journals each unique content and
+`package_bindings` records which `(name, version)` points at it. Consequently:
+
+* several versions bound to identical content share **one complete package**;
+* a version binds at most once and the binding can never change;
+* retrying an upload with identical content succeeds idempotently;
+* submitting different content for an already bound version is rejected
+  (`409 package_binding_conflict`) and never replaces the stored bytes;
+* versions that never receive a package keep working exactly as before
+  (their package endpoint answers `404 package_not_bound`).
+
+Uploads and downloads are streamed in fixed 1 MiB chunks; a 256 MiB package
+never sits whole in memory. A spooled upload is atomically moved onto its
+content path, so a crashed process can never leave a half-written final blob
+— only `tmp/*.part` residue, which is swept on the next startup.
+
+### Retention: what keeps a package downloadable
+
+Withdrawal keeps all metadata, including the package identity. The bytes of a
+blob can only be removed when **every** version bound to them is withdrawn
+**and** nothing still needs the content. A version is "needed" while it
+appears in:
+
+1. any environment's **current live manifest** (historical revisions do not
+   count);
+2. a rollout device target that is still **pending** on an active rollout —
+   cancelling or superseding that unauthorised target releases the need;
+3. an **unsettled authorisation** (`possibly_executing`), read from that
+   authorisation's own pinned manifest. Cancellation cannot release this one:
+   a device that may be executing keeps its bytes until it reports a terminal
+   result and a fresh status sample.
+
+History revisions, old plans and already-settled rollouts are records only
+and never protect bytes.
+
+### Reclamation
+
+An operator reclaims one blob by digest. Eligibility is evaluated inside a
+single `BEGIN IMMEDIATE` transaction; a blocked reclaim returns
+`409 package_reclaim_blocked` with the specific reasons. On success the bytes
+move to a quarantine directory inside the transaction and are deleted after
+commit, while the blob row and every binding are retained:
+
+* the version and its package identity (digest, size, `reclaimed` status)
+  stay queryable;
+* the download endpoint now answers `410 package_reclaimed`;
+* a download that already opened the file keeps streaming the complete
+  original bytes — reclamation renames/unlinks directory entries, never the
+  inode an open descriptor reads;
+* reclaiming an already-reclaimed digest is an idempotent replay;
+* re-uploading the identical content to a new, non-withdrawn release restores
+  the blob to `stored` and makes it downloadable again.
+
+### Rollout delivery guard
+
+Initiating a rollout is rejected (`409 rollout_package_unavailable`) when the
+pinned revision's manifest contains a version whose **bound** package has
+been reclaimed. The check runs inside the same write transaction that inserts
+the rollout, so no undeliverable target is ever registered and a concurrent
+reclaim cannot commit in between. Metadata-only versions are unaffected.
+Dependency solving, withdrawal and device-capacity rules are unchanged.
+
+### Concurrency and crash safety
+
+All metadata changes take the SQLite write lock up front, and the on-disk
+moves (temp → blob, blob → quarantine) are atomic same-filesystem renames.
+Multiple service processes sharing one SQLite file and one package directory
+therefore serialise safely: a reclaim cannot delete content that a concurrent
+upload is binding, and an in-flight download cannot be truncated. On restart,
+`PackageService.reconcile_storage()` removes stale upload temp files and
+orphan blob files, restores bytes from quarantine when a reclaim transaction
+never committed, and deletes quarantine residue when it did.
+
+### Package API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| PUT | `/plugins/{name}/versions/{version}/package` | Stream-upload and bind a package |
+| GET | `/plugins/{name}/versions/{version}/package` | Download the original bound bytes |
+| GET | `/packages` | List all blobs with bindings and status |
+| GET | `/packages/reclaim-candidates` | Blobs eligible for reclamation right now |
+| GET | `/packages/{sha256}` | One blob's status, size and bindings |
+| POST | `/packages/reclaim` | Reclaim one blob's bytes |
+
+**Upload** requires the headers `X-Package-Sha256` (64 lowercase hex chars),
+`X-Package-Size` (byte count) and `Content-Type: application/octet-stream`.
+The streamed bytes are hashed and counted as they arrive; a mismatch returns
+`422 checksum_mismatch` or `422 size_mismatch` and the spool file is removed.
+A first binding answers `201`; an identical retry answers `200` with
+`Idempotent-Replayed: true`. **Download** sets `Content-Length`,
+`X-Package-Sha256`, `X-Package-Size` and `Content-Disposition`. Version reads
+(`GET /plugins…`) embed a `package` descriptor (`null` for metadata-only
+releases). Error codes used by this layer: `missing_package_headers`,
+`invalid_sha256`, `invalid_size`, `checksum_mismatch`, `size_mismatch`,
+`version_withdrawn`, `package_binding_conflict`, `package_not_bound`,
+`package_reclaimed` (HTTP 410), `package_not_found`,
+`package_reclaim_blocked`, `rollout_package_unavailable`.
+
+### Package verification
+
+`scripts/verify_packages.py` starts two real uvicorn processes over one shared
+SQLite file and package directory and runs a repeatable end-to-end check
+(streaming upload/download of a runtime-generated 256 MiB package,
+deduplication, binding immutability, retention, in-flight download across
+reclaim, restart recovery and the rollout guard). All payloads are generated
+in a temporary working directory that is removed afterwards; nothing large is
+committed and no plugin is executed:
+
+```bash
+python3 scripts/verify_packages.py                 # 256 MiB package
+python3 scripts/verify_packages.py --size-mib 8    # quicker smoke run
+```
+
 ## API
 
 | Method | Path | Purpose |
@@ -194,6 +317,11 @@ before authorisation) and `superseded` (replaced before authorisation).
 | POST | `/plugins` | Publish a release |
 | GET | `/plugins`, `/plugins/{name}` | Read registry (including withdrawal state) |
 | POST | `/plugins/{name}/versions/{version}/withdraw` | Withdraw a release |
+| PUT | `/plugins/{name}/versions/{version}/package` | Upload and bind a package (streamed) |
+| GET | `/plugins/{name}/versions/{version}/package` | Download bound package bytes |
+| GET | `/packages`, `/packages/{sha256}` | Inspect stored/reclaimed blobs |
+| GET | `/packages/reclaim-candidates` | Blobs reclaimable right now |
+| POST | `/packages/reclaim` | Reclaim a blob's bytes |
 | POST | `/environments` | Create environment |
 | GET | `/environments`, `/environments/{id}` | Read environments |
 | GET | `/environments/{id}/history` | Revision history |
@@ -222,13 +350,19 @@ curl -s $BASE/environments/$ENV/plans/$PLAN/apply -X POST
 
 ```bash
 python -m pip install fastapi uvicorn
-PLUGINHUB_DB=./hub.sqlite3 uvicorn pluginhub.main:app --reload
+PLUGINHUB_DB=./hub.sqlite3 \
+PLUGINHUB_PACKAGE_DIR=./pluginhub-packages \
+uvicorn pluginhub.main:app --reload
 ```
 
-`create_app(db_path, clock=..., status_ttl_seconds=...)` accepts a
-controllable `Clock` and the evidence TTL, which the tests use to drive time
-deterministically instead of sleeping. By default the TTL is 30 seconds and
-can be overridden with `PLUGINHUB_STATUS_TTL_SECONDS`.
+`create_app(db_path, clock=..., status_ttl_seconds=..., package_dir=...,
+max_tmp_age_seconds=...)` accepts a controllable `Clock`, the evidence TTL,
+the package storage directory and the grace period after which an
+interrupted-upload temp file is considered stale and swept. By default the TTL
+is 30 seconds, packages live in `./pluginhub-packages` and stale temp files
+are 1 hour old; override them with `PLUGINHUB_STATUS_TTL_SECONDS`,
+`PLUGINHUB_PACKAGE_DIR` and `PLUGINHUB_TMP_MAX_AGE_SECONDS`. Any number of
+processes may share the same `PLUGINHUB_DB` and `PLUGINHUB_PACKAGE_DIR`.
 
 OpenAPI docs are served at `/docs`.
 
@@ -250,6 +384,14 @@ polls and multi-group devices), cancellation/supersession, request idempotency,
 result routing, and authorisation survival across disconnects and process
 restarts.
 
+The package suites cover streamed upload and checksum/size validation,
+immutable bindings and content deduplication, retention against live
+manifests/pending targets/unsettled authorisations, reclamation and the 410
+state, the rollout delivery guard, in-flight-download safety, and storage
+reconciliation after simulated crashes (`test_package_*.py`), plus threaded
+upload/reclaim races (`test_package_concurrency.py`). The cross-process
+behaviour over real HTTP is verified by `scripts/verify_packages.py`.
+
 ## Layout
 
 ```
@@ -261,7 +403,10 @@ pluginhub/
   solver.py          manifest solver (CSP + branch & bound)
   store.py           domain service (releases, environments, plans, restores)
   rollout.py         capacity-gated rollout service and device protocol
+  packages.py        content-addressed package storage, binding and reclamation
   api.py             FastAPI schemas and routes
   main.py            uvicorn entry point
 tests/
+scripts/
+  verify_packages.py  two-process end-to-end package verification (256 MiB)
 ```

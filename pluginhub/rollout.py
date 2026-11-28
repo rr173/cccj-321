@@ -97,12 +97,17 @@ class RolloutService:
         db_path: str,
         clock: Optional[Clock] = None,
         status_ttl_seconds: float = DEFAULT_STATUS_TTL_SECONDS,
+        package_service: Optional[Any] = None,
     ) -> None:
         self.db_path = db_path
         self.clock = clock or CONTROLLABLE_CLOCK
         if status_ttl_seconds <= 0:
             raise ValueError("status_ttl_seconds must be positive")
         self.status_ttl_seconds = float(status_ttl_seconds)
+        # Optional PackageService used only to refuse *new* rollouts pinned on
+        # reclaimed bound packages.  Planning, withdrawal and capacity rules
+        # are untouched.
+        self.package_service = package_service
         init_db(db_path)
 
     def _connect(self):
@@ -571,6 +576,16 @@ class RolloutService:
                             " different rollout request",
                         )
                     return self._rollout_view(conn, existing), True
+
+                # A fresh initiation must never register a target whose bound
+                # package bytes are gone.  Checked inside the same write
+                # transaction that inserts the rollout, so a concurrent
+                # reclaim cannot commit in between.  Idempotent replays never
+                # reach here: targets registered earlier stay registered.
+                if self.package_service is not None:
+                    self.package_service.assert_rollout_packages_available(
+                        conn, source["manifest"]
+                    )
 
                 max_seq = conn.execute(
                     "SELECT COALESCE(MAX(initiated_seq), 0) AS seq FROM rollouts"

@@ -179,6 +179,43 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_authorizations_one_unresolved
 
 CREATE INDEX IF NOT EXISTS idx_authorizations_device
     ON authorizations(device_id, created_at);
+
+-- ---------------------------------------------------------------------------
+-- Plugin package storage and retirement.
+--
+-- A *blob* is one unique byte sequence, identified by its SHA-256 digest and
+-- content length.  Any number of released (name, version) rows can bind the
+-- same blob, so identical content occupies one complete package on disk.
+-- Bindings are immutable: a version can be bound at most once and the bound
+-- digest can never be replaced.  A reclaimed blob keeps every row (so the
+-- version and its package identity stay queryable); only the bytes leave the
+-- package directory.
+-- ---------------------------------------------------------------------------
+
+CREATE TABLE IF NOT EXISTS package_blobs (
+    sha256         TEXT PRIMARY KEY,
+    size_bytes     INTEGER NOT NULL CHECK (size_bytes >= 0),
+    -- stored: bytes live in the package directory; reclaimed: bytes removed,
+    -- identity retained.  A re-upload of identical content flips it back.
+    status         TEXT NOT NULL CHECK (status IN ('stored', 'reclaimed')),
+    created_at     TEXT NOT NULL,
+    reclaimed_at   TEXT,
+    reclaim_reason TEXT
+);
+
+CREATE TABLE IF NOT EXISTS package_bindings (
+    name       TEXT NOT NULL,
+    version    INTEGER NOT NULL,
+    sha256     TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL CHECK (size_bytes >= 0),
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (name, version),
+    FOREIGN KEY (name, version) REFERENCES plugin_versions(name, version),
+    FOREIGN KEY (sha256) REFERENCES package_blobs(sha256)
+);
+
+CREATE INDEX IF NOT EXISTS idx_package_bindings_blob
+    ON package_bindings(sha256);
 """
 
 
@@ -217,13 +254,28 @@ def connect(db_path: str | Path) -> sqlite3.Connection:
     return conn
 
 
+def _iter_statements(script: str) -> Iterator[str]:
+    """Yield complete SQL statements, ignoring ``--`` line comments.
+
+    Splitting naively on ``;`` breaks as soon as a comment contains a
+    semicolon, so strip comments before splitting.
+    """
+    cleaned_lines = []
+    for line in script.splitlines():
+        idx = line.find("--")
+        cleaned_lines.append(line if idx < 0 else line[:idx])
+    cleaned = "\n".join(cleaned_lines)
+    for statement in cleaned.split(";"):
+        if statement.strip():
+            yield statement
+
+
 def init_db(db_path: str | Path) -> None:
     conn = connect(db_path)
     try:
         with immediate(conn):
-            for statement in SCHEMA.split(";"):
-                if statement.strip():
-                    conn.execute(statement)
+            for statement in _iter_statements(SCHEMA):
+                conn.execute(statement)
     finally:
         conn.close()
 

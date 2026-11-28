@@ -4,16 +4,17 @@ from __future__ import annotations
 
 import os
 from contextlib import asynccontextmanager
-from typing import Any, List, Optional
+from typing import Any, Iterator, List, Optional
 
 from fastapi import FastAPI, Request
 
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from . import __version__
 from .db import Clock
+from .packages import PackageService, STREAM_CHUNK_SIZE, _AlreadyBound
 from .ranges import VersionRange
 from .rollout import RolloutService
 from .store import ApiError, Hub, validate_name
@@ -130,6 +131,13 @@ class DeviceResultIn(BaseModel):
     sample_time: Optional[str] = None
 
 
+class ReclaimIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    sha256: str = Field(min_length=64, max_length=64)
+    reason: Optional[str] = Field(default=None, max_length=2000)
+
+
 def error_response(status: int, code: str, message: str) -> JSONResponse:
     return JSONResponse(
         status_code=status, content={"error": {"code": code, "message": message}}
@@ -141,13 +149,28 @@ def create_app(
     *,
     clock: Optional[Clock] = None,
     status_ttl_seconds: float = 30.0,
+    package_dir: Optional[str] = None,
+    max_tmp_age_seconds: Optional[float] = None,
 ) -> FastAPI:
     path = db_path or os.environ.get("PLUGINHUB_DB", "./pluginhub.sqlite3")
-    hub = Hub(path)
+    pkg_dir = package_dir or os.environ.get(
+        "PLUGINHUB_PACKAGE_DIR", "./pluginhub-packages"
+    )
+    tmp_age = (
+        float(os.environ["PLUGINHUB_TMP_MAX_AGE_SECONDS"])
+        if "PLUGINHUB_TMP_MAX_AGE_SECONDS" in os.environ
+        else max_tmp_age_seconds
+    )
+    packages = PackageService(
+        path, pkg_dir, **({} if tmp_age is None else {"max_tmp_age_seconds": tmp_age})
+    )
+    hub = Hub(path, package_service=packages)
     ttl = float(
         os.environ.get("PLUGINHUB_STATUS_TTL_SECONDS", status_ttl_seconds)
     )
-    rollouts = RolloutService(path, clock=clock, status_ttl_seconds=ttl)
+    rollouts = RolloutService(
+        path, clock=clock, status_ttl_seconds=ttl, package_service=packages
+    )
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -209,6 +232,192 @@ def create_app(
         name: str, version: int, body: Optional[WithdrawIn] = None
     ) -> dict[str, Any]:
         return hub.withdraw(name, version, body.reason if body else None)
+
+    # -- plugin packages ---------------------------------------------------
+
+    async def _drain_request(request: Request) -> None:
+        async for _chunk in request.stream():
+            pass
+
+    @app.put("/plugins/{name}/versions/{version}/package")
+    async def upload_package(name: str, version: int, request: Request):
+        """Stream-bind a package to one registered, non-withdrawn release.
+
+        Required headers: ``Content-Type: application/octet-stream``,
+        ``X-Package-Sha256`` (64 lowercase hex chars) and ``X-Package-Size``
+        (byte count).  The body is streamed in 1 MiB chunks: packages of at
+        least 256 MiB are supported without buffering the whole payload.
+
+        Bindings are immutable.  An identical retry returns the existing
+        binding with ``Idempotent-Replayed: true``; a different payload for
+        an already bound version is rejected with ``409
+        package_binding_conflict`` and never replaces it.
+        """
+        digest_header = request.headers.get("x-package-sha256")
+        size_header = request.headers.get("x-package-size")
+        if not digest_header or size_header is None:
+            await _drain_request(request)
+            raise ApiError(
+                422,
+                "missing_package_headers",
+                "X-Package-Sha256 and X-Package-Size headers are required",
+            )
+        digest = PackageService._validate_digest(digest_header.strip())
+        try:
+            declared_size = int(size_header)
+        except (TypeError, ValueError):
+            await _drain_request(request)
+            raise ApiError(
+                422, "invalid_size", "X-Package-Size must be a non-negative integer"
+            )
+        if declared_size < 0:
+            await _drain_request(request)
+            raise ApiError(
+                422, "invalid_size", "X-Package-Size must be a non-negative integer"
+            )
+        content_length = request.headers.get("content-length")
+        if content_length is not None and int(content_length) != declared_size:
+            await _drain_request(request)
+            raise ApiError(
+                422,
+                "size_mismatch",
+                "Content-Length does not match the declared X-Package-Size",
+                details={
+                    "content_length": int(content_length),
+                    "declared_size": declared_size,
+                },
+            )
+
+        # Pre-checks: release must exist and not be withdrawn, and an
+        # existing binding can only ever be retried identically.
+        try:
+            sink = packages.prepare_upload(name, version, declared_size)
+        except _AlreadyBound as exc:
+            await _drain_request(request)
+            existing = hub.get_plugin(name)
+            bound = next(
+                item["package"]
+                for item in existing["versions"]
+                if item["version"] == version
+            )
+            if (
+                bound is not None
+                and bound["sha256"] == digest
+                and bound["size_bytes"] == declared_size
+            ):
+                return JSONResponse(
+                    status_code=200,
+                    content={
+                        "name": name,
+                        "version": version,
+                        "sha256": bound["sha256"],
+                        "size_bytes": bound["size_bytes"],
+                        "status": bound["status"],
+                        "bound_at": bound["bound_at"],
+                        "reclaimed_at": bound["reclaimed_at"],
+                        "idempotent_replayed": True,
+                    },
+                    headers={"Idempotent-Replayed": "true"},
+                )
+            raise ApiError(
+                409,
+                "package_binding_conflict",
+                f"{name} {version} is already bound to package"
+                f" {exc.digest}; bindings are immutable and different content"
+                " cannot replace it",
+                details={
+                    "bound_sha256": bound["sha256"] if bound else exc.digest,
+                    "submitted_sha256": digest,
+                },
+            )
+
+        actual_size = 0
+        try:
+            async for chunk in request.stream():
+                sink.write_chunk(chunk)
+                actual_size += len(chunk)
+            actual_digest, streamed_size = sink.finish()
+        except Exception:
+            sink.abort()
+            raise
+        view = packages.commit_upload(
+            name,
+            version,
+            sink,
+            expected_sha256=digest,
+            expected_size=declared_size,
+            actual_sha256=actual_digest,
+            actual_size=streamed_size,
+        )
+        return JSONResponse(
+            status_code=201,
+            content=view,
+            headers={
+                "Idempotent-Replayed": "true"
+                if view["idempotent_replayed"]
+                else "false"
+            },
+        )
+
+    @app.get("/plugins/{name}/versions/{version}/package")
+    def download_package(name: str, version: int):
+        """Stream the original bound bytes.
+
+        Returns ``404 package_not_bound`` for metadata-only releases and
+        ``410 package_reclaimed`` once the bytes have been retired (the
+        binding itself stays queryable on the version).  The file is opened
+        before responding, so a reclaim committing mid-download cannot
+        truncate an in-flight transfer.
+        """
+        handle, meta = packages.open_for_download(name, version)
+
+        def iterate() -> Iterator[bytes]:
+            try:
+                while True:
+                    chunk = handle.read(STREAM_CHUNK_SIZE)
+                    if not chunk:
+                        break
+                    yield chunk
+            finally:
+                handle.close()
+
+        headers = {
+            "Content-Length": str(meta["size_bytes"]),
+            "X-Package-Sha256": meta["sha256"],
+            "X-Package-Size": str(meta["size_bytes"]),
+            "Content-Disposition": (
+                f'attachment; filename="{name}-{version}.pkg"'
+            ),
+        }
+        return StreamingResponse(
+            iterate(),
+            media_type="application/octet-stream",
+            headers=headers,
+        )
+
+    @app.get("/packages")
+    def list_packages() -> dict[str, Any]:
+        return packages.list_packages()
+
+    @app.get("/packages/reclaim-candidates")
+    def reclaim_candidates() -> dict[str, Any]:
+        return {"packages": packages.reclaim_eligible()}
+
+    @app.get("/packages/{sha256}")
+    def get_package(sha256: str) -> dict[str, Any]:
+        return packages.get_package(sha256)
+
+    @app.post("/packages/reclaim")
+    def reclaim_package(body: ReclaimIn) -> dict[str, Any]:
+        """Retire one content blob's bytes.
+
+        Eligibility is enforced inside one write transaction: every version
+        bound to the digest must already be withdrawn, and no live manifest,
+        pending device target or unsettled authorisation may need it.  The
+        blob row and all bindings are retained; only bytes are removed.
+        Reclaiming an already-reclaimed digest is an idempotent replay.
+        """
+        return packages.reclaim(body.sha256.strip(), reason=body.reason)
 
     # -- environments -----------------------------------------------------
 
